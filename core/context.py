@@ -135,6 +135,13 @@ class Context:
     
     # Importance (0.0 - 1.0, set by LLM or heuristic)
     importance: float = 0.5
+    confidence: float = 0.5
+    source_count: int = 1
+    last_verified_at: Optional[float] = None
+    stability: str = "stable"
+    person_id: str = ""
+    place_id: str = ""
+    conflict_group_id: str = ""
     
     # Temporal
     created_at: float = field(default_factory=time.time)   # unix timestamp
@@ -227,10 +234,17 @@ class Context:
             "tags": self.tags,
             "emotion": self.emotion,
             "importance": self.importance,
+            "confidence": self.confidence,
+            "source_count": self.source_count,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "last_accessed": self.last_accessed,
             "event_time": self.event_time,
+            "last_verified_at": self.last_verified_at,
+            "stability": self.stability,
+            "person_id": self.person_id,
+            "place_id": self.place_id,
+            "conflict_group_id": self.conflict_group_id,
             "access_count": self.access_count,
             "link_count": self.link_count,
             "linked_uris": self.linked_uris,

@@ -7,7 +7,9 @@ Stage 1 writes candidate memories first; canonical contexts come later.
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -31,6 +33,12 @@ DIMENSION_TO_TYPE = {
 
 ALWAYS_MERGE_CATEGORIES = {"person", "preference"}
 MERGE_SUPPORTED_CATEGORIES = {"person", "object", "preference", "pattern", "goal"}
+EXTRACTION_DEBUG_LOG = Path(__file__).resolve().parents[1] / "logs" / "memory_extraction_debug.jsonl"
+MAX_DEBUG_TEXT = 12000
+
+
+class ExtractionResponseError(RuntimeError):
+    """Raised when an LLM extraction response cannot be trusted."""
 
 
 @dataclass
@@ -127,6 +135,123 @@ class MemoryExtractor:
     def __init__(self, llm_fn=None):
         self.llm_fn = llm_fn
 
+    def _append_debug_log(
+        self,
+        *,
+        reason: str,
+        prompt: str,
+        response: str,
+        session_id: str,
+        source_id: str,
+        user: str,
+        repaired_response: str = "",
+    ) -> None:
+        EXTRACTION_DEBUG_LOG.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "ts": time.time(),
+            "reason": reason,
+            "session_id": session_id,
+            "source_id": source_id,
+            "user": user,
+            "prompt_preview": prompt[:MAX_DEBUG_TEXT],
+            "response_preview": response[:MAX_DEBUG_TEXT],
+            "repaired_response_preview": repaired_response[:MAX_DEBUG_TEXT] if repaired_response else "",
+        }
+        with EXTRACTION_DEBUG_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+    def _normalize_extraction_payload(self, data: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(data, list):
+            return {"memories": data}
+        if not isinstance(data, dict):
+            return None
+        if isinstance(data.get("memories"), list):
+            return {"memories": data["memories"]}
+        for key in ("candidate_memories", "candidates", "items"):
+            if isinstance(data.get(key), list):
+                return {"memories": data[key]}
+        return None
+
+    def _build_repair_prompt(self, response: str) -> str:
+        return (
+            "请把下面这段模型输出，整理成严格 JSON。\n"
+            "只输出 JSON，不要解释，不要 markdown。\n"
+            "格式必须是：\n"
+            "{\n"
+            '  "memories": [\n'
+            "    {\n"
+            '      "category": "person|activity|object|place|preference|taboo|goal|pattern|thought",\n'
+            '      "abstract": "...",\n'
+            '      "overview": "...",\n'
+            '      "content": "...",\n'
+            '      "source_span": "",\n'
+            '      "speaker_id": "",\n'
+            '      "speaker_name": "",\n'
+            '      "subject_guess": "",\n'
+            '      "evidence_quote": "",\n'
+            '      "confidence": 0.0,\n'
+            '      "reason": "",\n'
+            '      "conflicts_with": [],\n'
+            '      "meta": {}\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "如果没有任何可提取记忆，返回 {\"memories\": []}\n\n"
+            "待整理文本：\n"
+            f"{response[:MAX_DEBUG_TEXT]}"
+        )
+
+    async def _repair_extraction_response(self, response: str) -> str:
+        if not self.llm_fn or not response.strip():
+            return ""
+        try:
+            return await self.llm_fn(self._build_repair_prompt(response))
+        except Exception as exc:
+            logger.warning("Repair extraction response failed: %s", exc)
+            return ""
+
+    async def _parse_or_repair_payload(
+        self,
+        *,
+        prompt: str,
+        response: str,
+        session_id: str,
+        source_id: str,
+        user: str,
+    ) -> Dict[str, Any]:
+        parsed = self._normalize_extraction_payload(parse_json_from_response(response))
+        if parsed is not None:
+            return parsed
+
+        repaired_response = await self._repair_extraction_response(response)
+        if repaired_response:
+            repaired = self._normalize_extraction_payload(parse_json_from_response(repaired_response))
+            if repaired is not None:
+                logger.warning("Recovered malformed extraction response for source %s via repair pass", source_id or session_id)
+                self._append_debug_log(
+                    reason="repaired_extraction_response",
+                    prompt=prompt,
+                    response=response,
+                    repaired_response=repaired_response,
+                    session_id=session_id,
+                    source_id=source_id,
+                    user=user,
+                )
+                return repaired
+
+        self._append_debug_log(
+            reason="invalid_extraction_response",
+            prompt=prompt,
+            response=response,
+            repaired_response=repaired_response,
+            session_id=session_id,
+            source_id=source_id,
+            user=user,
+        )
+        raise ExtractionResponseError(
+            f"Extractor response was not valid JSON with a memories array for source {source_id or session_id}"
+        )
+
     async def extract(
         self,
         messages: List[Dict[str, str]],
@@ -162,10 +287,42 @@ class MemoryExtractor:
 
         try:
             response = await self.llm_fn(prompt)
-            data = parse_json_from_response(response) or {}
+            if response is None:
+                response = ""
+            if not isinstance(response, str):
+                response = str(response)
+            if not response.strip():
+                self._append_debug_log(
+                    reason="empty_extraction_response",
+                    prompt=prompt,
+                    response=response,
+                    session_id=session_id,
+                    source_id=source_id,
+                    user=user,
+                )
+                raise ExtractionResponseError(
+                    f"Extractor returned an empty response for source {source_id or session_id}"
+                )
+
+            data = await self._parse_or_repair_payload(
+                prompt=prompt,
+                response=response,
+                session_id=session_id,
+                source_id=source_id,
+                user=user,
+            )
+
+            memories = data.get("memories", [])
+            if not isinstance(memories, list):
+                raise ExtractionResponseError(
+                    f"Extractor response contained a non-list memories field for source {source_id or session_id}"
+                )
 
             candidates = []
-            for mem in data.get("memories", []):
+            for mem in memories:
+                if not isinstance(mem, dict):
+                    logger.warning("Skipping non-dict memory payload: %r", mem)
+                    continue
                 category = mem.get("category", "thought")
                 if category not in DIMENSION_TO_TYPE:
                     category = "thought"
@@ -191,11 +348,14 @@ class MemoryExtractor:
                     meta=mem.get("meta", {}),
                 ))
 
-            logger.info(f"Extracted {len(candidates)} candidate memories")
+            if not candidates:
+                logger.info("LLM returned explicit empty memories array for source %s", source_id or session_id)
+            else:
+                logger.info("Extracted %s candidate memories", len(candidates))
             return candidates
         except Exception as e:
-            logger.error(f"Memory extraction failed: {e}")
-            return []
+            logger.error("Memory extraction failed: %s", e)
+            raise
 
     async def merge_memory_bundle(
         self,
@@ -238,7 +398,7 @@ class MemoryExtractor:
                 reason=str(data.get("reason", "")).strip(),
             )
         except Exception as e:
-            logger.error(f"Memory merge bundle failed: {e}")
+            logger.error("Memory merge bundle failed: %s", e)
             return None
 
     def candidate_to_context(self, candidate: CandidateMemory, session_id: str = "") -> Context:
@@ -252,6 +412,13 @@ class MemoryExtractor:
             content=candidate.content,
             context_type=context_type.value,
             category=candidate.category,
+            confidence=candidate.confidence,
+            source_count=1,
+            last_verified_at=time.time(),
+            stability="conflicting" if candidate.conflicts_with else ("stable" if candidate.confidence >= 0.75 else "drifting"),
+            person_id=(candidate.meta or {}).get("person_id", ""),
+            place_id=(candidate.meta or {}).get("place_id", ""),
+            conflict_group_id=(candidate.meta or {}).get("conflict_group_id", ""),
             source_session=session_id or candidate.source_session,
             meta={
                 "confidence": candidate.confidence,
@@ -264,4 +431,3 @@ class MemoryExtractor:
                 **(candidate.meta or {}),
             },
         )
-

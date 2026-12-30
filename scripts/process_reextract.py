@@ -1,47 +1,34 @@
 #!/usr/bin/env python3
-"""Re-extract memories from sources with enhanced rules.
+"""Re-extract memories into candidate_memories with explicit DB targeting."""
 
-Key rules:
-1. Preserve 木马 memories (VIP list)
-2. Group chat filtering:
-   - tier0 (junk groups) → skip
-   - tier1 (core circle) → treat as private chat
-   - tier2 (quality groups) → keep
-3. 9-dimension model: person/activity/object/place/preference/taboo/goal/pattern/thought
-"""
-
+import argparse
 import asyncio
 import json
 import logging
-import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Sequence, Tuple
 
-# Add workspace to path (amber_memory is a symlink in workspace)
 workspace_dir = Path.home() / ".openclaw" / "workspace"
 sys.path.insert(0, str(workspace_dir))
 
-# Import from amber_memory package
-import amber_memory
 from amber_memory.client import AmberMemory
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s'
+from db_workflow import (
+    collect_db_stats,
+    guard_mutating_db,
+    initialize_amber_schema,
+    print_db_summary,
+    resolve_db_path,
 )
+from openclaw_llm import OpenClawConfiguredLLM
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path.home() / ".amber" / "memory.db"
-BATCH_SIZE = 10  # Test with small batch first
+DEFAULT_BATCH_SIZE = 10
 
-# Doubao ARK API config
-ARK_API_KEY = os.getenv("ARK_API_KEY", "2cad7b32-7bcc-4b36-a545-82bf75eadd8f")
-ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
-ARK_MODEL = "ep-20260228010804-gbtgr"  # doubao multimodal embedding endpoint
-
-# VIP list (木马 etc.)
 VIP_LIST = """
 - 木马：Frankie 最重要的人，所有相关记忆都要提取（只是不主动提及）
 - 张丙萱（父亲，微信名颍川散人/风轻扬）
@@ -50,280 +37,401 @@ VIP_LIST = """
 - 发小们（十一去哪群成员）
 """
 
-# Group chat tiers
 TIER0_JUNK_GROUPS = [
-    "乐高", "游戏", "广告", "羊毛", "拼单", "团购",
-    # Add more junk group keywords
+    "乐高",
+    "游戏",
+    "广告",
+    "羊毛",
+    "拼单",
+    "团购",
 ]
 
 TIER1_CORE_GROUPS = [
-    "十一去哪", "十一去哪儿", "司令部", "总统府",
-    # Add more core group names
+    "十一去哪",
+    "十一去哪儿",
+    "司令部",
+    "👶🏻总统府",
+    "总统府",
+    "废物交流所",
+    "深圳AI coffee chat",
+    "深圳AI Coffee Chat",
+    "深圳 AI coffee chat",
+    "深圳 AI Coffee Chat",
 ]
 
 TIER2_QUALITY_GROUPS = [
-    "OpenClaw", "缘社", "生财有术",
-    # Add more quality group names
+    "OpenClaw",
+    "缘社",
+    "生财有术",
 ]
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Re-extract sources into candidate_memories on an explicit SQLite DB."
+    )
+    parser.add_argument("--db", required=True, help="Target SQLite database path.")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--limit", type=int, default=0, help="Process only the first N matching sources.")
+    parser.add_argument(
+        "--model-ref",
+        help="OpenClaw model ref to use, e.g. yunnet/claude-opus-4-6. Defaults to openclaw.json primary.",
+    )
+    parser.add_argument(
+        "--openclaw-config",
+        help="Path to OpenClaw JSON config. Defaults to ~/.openclaw/openclaw.json.",
+    )
+    parser.add_argument(
+        "--llm-timeout",
+        type=int,
+        default=90,
+        help="Per-request LLM timeout in seconds.",
+    )
+    parser.add_argument(
+        "--source-id",
+        action="append",
+        dest="source_ids",
+        default=[],
+        help="Specific source ID to include. Repeat to pass multiple IDs.",
+    )
+    parser.add_argument(
+        "--clear-contexts",
+        action="store_true",
+        help="Delete canonical contexts, links, and embeddings before processing.",
+    )
+    parser.add_argument(
+        "--clear-candidates",
+        action="store_true",
+        help="Delete all candidate_memories before processing.",
+    )
+    parser.add_argument(
+        "--reset-sources",
+        action="store_true",
+        help="Reset matching sources to unprocessed before processing.",
+    )
+    parser.add_argument(
+        "--allow-prod-db",
+        action="store_true",
+        help="Allow writes to ~/.amber/memory.db.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompts.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned actions and matching source counts without modifying the DB.",
+    )
+    return parser.parse_args()
+
+
 def classify_group(group_name: str) -> str:
-    """Classify group chat tier."""
     if not group_name:
         return "unknown"
-    
+
     group_lower = group_name.lower()
-    
-    # Check tier0 (junk)
+
     for keyword in TIER0_JUNK_GROUPS:
         if keyword.lower() in group_lower:
             return "tier0"
-    
-    # Check tier1 (core)
+
     for name in TIER1_CORE_GROUPS:
         if name in group_name:
             return "tier1"
-    
-    # Check tier2 (quality)
+
     for name in TIER2_QUALITY_GROUPS:
         if name in group_name:
             return "tier2"
-    
-    # Default: treat as tier2 (keep)
+
     return "tier2"
 
 
-async def call_doubao_llm(prompt: str) -> str:
-    """Call Doubao LLM via ARK API."""
-    import aiohttp
-    import ssl
-    
-    # Disable SSL verification for Python 3.7
-    ssl_context = ssl.create_default_context()
-    ssl_context.check_hostname = False
-    ssl_context.verify_mode = ssl.CERT_NONE
-    
-    url = f"{ARK_BASE_URL}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {ARK_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": ARK_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-    }
-    
-    connector = aiohttp.TCPConnector(ssl=ssl_context)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        async with session.post(url, headers=headers, json=payload, timeout=60) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise Exception(f"ARK API error {resp.status}: {text}")
-            data = await resp.json()
-            return data["choices"][0]["message"]["content"]
-
-
 def format_source_as_messages(source_type: str, content: str, metadata: str):
-    """Convert source data to message format for compress_session."""
     try:
         meta = json.loads(metadata) if metadata else {}
-    except:
+    except json.JSONDecodeError:
         meta = {}
-    
-    # Check if group chat
+
     is_group = meta.get("is_group", False)
     group_name = meta.get("group_name", "")
-    
+    group_tier = "direct"
+
     if is_group and group_name:
-        tier = classify_group(group_name)
-        if tier == "tier0":
-            # Skip junk groups
-            return None, None
-        elif tier == "tier1":
-            # Treat as private chat
+        group_tier = classify_group(group_name)
+        if group_tier == "tier0":
+            return None, None, group_tier, group_name
+        if group_tier in {"tier1", "tier2"}:
             is_group = False
-    
+
     if source_type == "chat":
-        # WeChat message format
         sender = meta.get("sender", "unknown")
-        return [{"role": "user", "content": f"[{sender}]: {content}"}], is_group
-    elif source_type == "text":
-        # Diary or note
-        return [{"role": "user", "content": content}], False
+        return [{"role": "user", "content": f"[{sender}]: {content}"}], is_group, group_tier, group_name
+
+    return [{"role": "user", "content": content}], False, group_tier, group_name
+
+
+def count_pending_candidates(conn: sqlite3.Connection, source_session: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM candidate_memories WHERE source_session = ? AND status = 'pending'",
+        (source_session,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def reset_sources(conn: sqlite3.Connection, source_ids: Sequence[str]) -> int:
+    if source_ids:
+        placeholders = ",".join("?" for _ in source_ids)
+        cur = conn.execute(
+            f"UPDATE sources SET processed = 0 WHERE id IN ({placeholders})",
+            tuple(source_ids),
+        )
     else:
-        return [{"role": "user", "content": content}], False
+        cur = conn.execute("UPDATE sources SET processed = 0")
+    return cur.rowcount
 
 
-async def process_batch(memory: AmberMemory, sources: list):
-    """Process a batch of sources and stage memories to candidate_memories."""
+def build_unprocessed_query(source_ids: Sequence[str], limit: int) -> Tuple[str, List[str]]:
+    query = [
+        "SELECT id, type, raw_content, metadata, process_result, created_at",
+        "FROM sources",
+        "WHERE processed = 0",
+    ]
+    params: List[str] = []
+
+    if source_ids:
+        placeholders = ",".join("?" for _ in source_ids)
+        query.append(f"AND id IN ({placeholders})")
+        params.extend(source_ids)
+
+    query.append("ORDER BY created_at ASC")
+
+    if limit > 0:
+        query.append("LIMIT ?")
+        params.append(str(limit))
+
+    return " ".join(query), params
+
+
+def planned_actions(args: argparse.Namespace) -> List[str]:
+    actions: List[str] = []
+    if args.clear_contexts:
+        actions.append("clear contexts, links, and embeddings")
+    if args.clear_candidates:
+        actions.append("clear candidate_memories")
+    if args.reset_sources:
+        actions.append(
+            "reset specific sources to unprocessed"
+            if args.source_ids
+            else "reset all sources to unprocessed"
+        )
+    actions.append("extract matching unprocessed sources into candidate_memories")
+    return actions
+
+
+async def process_batch(memory: AmberMemory, sources: list) -> Tuple[int, int, int]:
     processed_count = 0
     candidate_count = 0
     skipped_count = 0
-    
-    for source_id, source_type, content, metadata, created_at in sources:
+
+    for source_id, source_type, content, metadata, prior_process_result, _created_at in sources:
+        source_session = f"source_{source_id}"
+
         try:
-            # Format as messages
             result = format_source_as_messages(source_type, content, metadata)
             if result is None or result[0] is None:
-                # Skip tier0 junk groups
                 memory.store.mark_source_processed(source_id, [])
                 skipped_count += 1
                 continue
-            
-            messages, is_group = result
-            
-            # Build summary with VIP list and group context
+
+            messages, is_group, group_tier, group_name = result
+            before_count = count_pending_candidates(memory.store.conn, source_session)
+
             summary_parts = []
-            if is_group:
+            if group_tier == "tier1" and group_name:
+                summary_parts.append(
+                    f"⚠️ 这是核心群「{group_name}」的共享上下文模式。"
+                    "允许提取所有参与者的重要信息，用于社群脉络和日简报；"
+                    "优先保留人物画像、合作/项目线索、稳定偏好、值得跟进的事项；"
+                    "但绝不能把他人的经历、偏好或目标写成 Frankie 本人的。"
+                )
+            elif group_tier == "tier2" and group_name:
+                summary_parts.append(
+                    f"⚠️ 这是高质量群「{group_name}」的共享上下文模式。"
+                    "可以提取其他参与者的重要信息，但只保留对 Frankie 长期有用的内容，"
+                    "避免琐碎群聊和无关闲聊。"
+                )
+            elif is_group:
                 summary_parts.append("⚠️ 这是群聊记录，只提取 Frankie（「我:」）的记忆。")
             summary_parts.append(f"\n🌟 重要人物（VIP）：\n{VIP_LIST}")
-            summary = "\n".join(summary_parts)
-            
-            # compress_session now writes to candidate_memories (pending), not contexts
+
             await memory.compress_session(
                 messages=messages,
                 user="frankie",
-                session_id=f"source_{source_id}",
-                summary=summary,
+                session_id=source_session,
+                summary="\n".join(summary_parts),
             )
-            
-            # Count staged candidates for this source
-            cur = memory.store.conn.execute(
-                "SELECT COUNT(*) FROM candidate_memories WHERE source_session = ? AND status = 'pending'",
-                (f"source_{source_id}",)
-            )
-            staged = cur.fetchone()[0]
+
+            after_count = count_pending_candidates(memory.store.conn, source_session)
+            staged = max(after_count - before_count, 0)
             candidate_count += staged
-            
-            # Mark source as processed
+
+            if staged == 0 and prior_process_result and prior_process_result.strip() not in {
+                "[]",
+                "[\"skipped:not-tier1-2\"]",
+            }:
+                logger.warning(
+                    "Source %s previously had extracted memories but current run staged 0 candidates; leaving it unprocessed",
+                    source_id,
+                )
+                continue
+
             memory.store.mark_source_processed(source_id, [])
-            
             processed_count += 1
-            
+
             if processed_count % 100 == 0:
-                logger.info(f"Processed {processed_count} sources, staged {candidate_count} candidates, skipped {skipped_count}")
-        
-        except Exception as e:
-            logger.error(f"Error processing source {source_id}: {e}")
-            memory.store.mark_source_processed(source_id, [])
-            continue
-    
+                logger.info(
+                    "Processed %s sources, staged %s new candidates, skipped %s",
+                    processed_count,
+                    candidate_count,
+                    skipped_count,
+                )
+        except Exception as exc:
+            logger.error("Error processing source %s: %s", source_id, exc)
+            logger.info("Leaving source %s as unprocessed for retry", source_id)
+
     return processed_count, candidate_count, skipped_count
 
 
-async def main():
-    """Main processing loop."""
-    if not DB_PATH.exists():
-        logger.error(f"Database not found: {DB_PATH}")
-        return
-    
-    # Ask for confirmation to clear contexts
-    print("\n⚠️  This will:")
-    print("1. Clear all existing contexts (memories)")
-    print("2. Reset all sources to unprocessed")
-    print("3. Re-extract memories with new rules")
-    print("\nContinue? (yes/no): ", end="")
-    
-    # Auto-confirm in non-interactive mode
-    if not sys.stdin.isatty():
-        confirm = "yes"
-        print("yes (auto-confirmed)")
-    else:
-        confirm = input().strip().lower()
-    
-    if confirm != "yes":
-        print("Aborted.")
-        return
-    
-    # Clear contexts and reset sources
-    logger.info("Clearing contexts table...")
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("DELETE FROM contexts")
-    conn.execute("UPDATE sources SET processed = 0, process_result = '[]'")
-    conn.commit()
-    conn.close()
-    logger.info("Contexts cleared, sources reset.")
-    
-    # Initialize AmberMemory with Doubao LLM
-    memory = AmberMemory(
-        db_path=str(DB_PATH),
-        llm_fn=call_doubao_llm
-    )
-    
-    # Count unprocessed - use direct SQL instead of list_unprocessed_sources
-    conn = sqlite3.connect(str(DB_PATH))
+async def main() -> None:
+    args = parse_args()
+    db_path = resolve_db_path(args.db)
+
+    destructive = args.clear_contexts or args.clear_candidates or args.reset_sources
+    if not args.dry_run:
+        initialize_amber_schema(db_path)
+        guard_mutating_db(
+            db_path,
+            allow_prod=args.allow_prod_db,
+            yes=args.yes,
+            action="process_reextract.py",
+            destructive=destructive,
+        )
+
+    print_db_summary(db_path, "Before re-extract")
+
+    query, params = build_unprocessed_query(args.source_ids, args.limit)
+    conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    cursor = conn.execute(
-        "SELECT id, type, raw_content, metadata, created_at FROM sources WHERE processed = 0 ORDER BY created_at ASC"
-    )
+
+    if args.dry_run:
+        if args.reset_sources:
+            reset_target = len(args.source_ids) if args.source_ids else collect_db_stats(db_path)["sources_total"]
+        else:
+            reset_target = 0
+        cursor = conn.execute(query, params)
+        matching = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        print(
+            json.dumps(
+                {
+                    "db": str(db_path),
+                    "actions": planned_actions(args),
+                    "matching_sources": len(matching),
+                    "selected_source_ids": args.source_ids[:20],
+                    "reset_target_count": reset_target,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if args.clear_contexts:
+        logger.info("Clearing canonical tables on %s", db_path)
+        conn.execute("DELETE FROM contexts")
+        conn.execute("DELETE FROM links")
+        conn.execute("DELETE FROM embeddings")
+
+    if args.clear_candidates:
+        logger.info("Clearing candidate_memories on %s", db_path)
+        conn.execute("DELETE FROM candidate_memories")
+
+    if args.reset_sources:
+        updated = reset_sources(conn, args.source_ids)
+        logger.info("Reset %s sources to unprocessed", updated)
+
+    conn.commit()
+
+    cursor = conn.execute(query, params)
     unprocessed = [dict(row) for row in cursor.fetchall()]
     conn.close()
-    
+
     total_unprocessed = len(unprocessed)
-    logger.info(f"Found {total_unprocessed} unprocessed sources")
-    
+    logger.info("Found %s matching unprocessed sources", total_unprocessed)
+
     if total_unprocessed == 0:
-        logger.info("No unprocessed sources, exiting")
+        logger.info("No matching sources, exiting")
         return
-    
-    # Process in batches
+
+    llm = OpenClawConfiguredLLM(
+        config_path=args.openclaw_config,
+        model_ref=args.model_ref,
+        request_timeout=args.llm_timeout,
+    )
+    logger.info(
+        "Using OpenClaw LLM %s (%s)",
+        llm.model_ref,
+        llm.provider.get("api", "unknown"),
+    )
+    memory = AmberMemory(db_path=str(db_path), llm_fn=llm.chat)
+
     offset = 0
     total_processed = 0
-    total_memories = 0
+    total_candidates = 0
     total_skipped = 0
-    
+
     while offset < total_unprocessed:
-        batch_num = offset // BATCH_SIZE + 1
-        logger.info(f"\n=== Batch {batch_num} (offset {offset}) ===")
-        
-        # Get batch
-        batch = unprocessed[offset:offset + BATCH_SIZE]
+        batch_num = offset // args.batch_size + 1
+        batch = unprocessed[offset : offset + args.batch_size]
         if not batch:
             break
-        
-        # Convert to tuple format expected by process_batch
+
+        logger.info("=== Batch %s (offset %s) ===", batch_num, offset)
         sources = [
             (
                 src["id"],
                 src["type"],
                 src["raw_content"],
                 src["metadata"],
-                src["created_at"]
+                src["process_result"],
+                src["created_at"],
             )
             for src in batch
         ]
-        
+
         processed, staged, skipped = await process_batch(memory, sources)
         total_processed += processed
-        total_memories += staged
+        total_candidates += staged
         total_skipped += skipped
-        
-        offset += BATCH_SIZE
-        
-        logger.info(f"Batch {batch_num} complete: {processed} sources → {staged} candidates staged (skipped {skipped})")
-        logger.info(f"Progress: {total_processed + total_skipped}/{total_unprocessed} ({100*(total_processed + total_skipped)/total_unprocessed:.1f}%)")
-    
-    logger.info(f"\n=== Processing complete ===")
-    logger.info(f"Total processed: {total_processed} sources")
-    logger.info(f"Total skipped: {total_skipped} sources (tier0 junk groups)")
-    logger.info(f"Total staged: {total_memories} candidates in pending")
-    
-    # Final stats
-    conn = sqlite3.connect(str(DB_PATH))
-    cursor = conn.execute("SELECT COUNT(*) FROM contexts")
-    total_contexts = cursor.fetchone()[0]
-    cursor = conn.execute("SELECT COUNT(*) FROM candidate_memories")
-    total_candidates = cursor.fetchone()[0]
-    cursor = conn.execute("SELECT COUNT(*) FROM candidate_memories WHERE status='pending'")
-    pending_candidates = cursor.fetchone()[0]
-    
-    conn.close()
-    
-    logger.info(f"\nFinal database stats:")
-    logger.info(f"Total contexts (canonical): {total_contexts}")
-    logger.info(f"Total candidates: {total_candidates}")
-    logger.info(f"Pending candidates: {pending_candidates} (run promote_candidates.py to promote)")
+        offset += args.batch_size
+
+        progress = total_processed + total_skipped
+        logger.info(
+            "Batch %s complete: %s sources -> %s new candidates (skipped %s)",
+            batch_num,
+            processed,
+            staged,
+            skipped,
+        )
+        logger.info("Progress: %s/%s (%.1f%%)", progress, total_unprocessed, 100 * progress / total_unprocessed)
+
+    logger.info("=== Processing complete ===")
+    logger.info("Total processed: %s", total_processed)
+    logger.info("Total skipped: %s", total_skipped)
+    logger.info("Total staged candidates: %s", total_candidates)
+    print_db_summary(db_path, "After re-extract")
 
 
 if __name__ == "__main__":

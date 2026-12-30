@@ -3,6 +3,24 @@
 *起草：Amber*
 *日期：2026-04-01*
 
+## 2026-04-02 实施状态
+
+已完成：
+- [x] `candidate_memories` 表已经落地
+- [x] 提取器默认改为 candidate-first，不再直接写 `contexts`
+- [x] `evidence_quote / source_span / confidence / speaker_*` 已进入 candidate schema
+- [x] 候选校验器 v1 已落地（speaker / 时间 / taboo / 基本冲突）
+- [x] `valid_from / valid_to` 已加入 canonical schema
+- [x] canonical `contexts` 已补 `confidence / source_count / last_verified_at / stability / person_id / conflict_group_id`
+- [x] `people` 表已落地为最小可用版
+- [x] 测试库 → 候选提取 → promote → 生产覆盖 脚本已经补齐
+
+未完成：
+- [ ] consolidation / dream job 还没有真正实现
+- [ ] 检索结果还没有把 `confidence / source_count / stability` 明确暴露给上层调用
+- [ ] `people` 目前是最小 exact-match 解析，还不是完整 alias / entity resolution
+- [ ] rollout 前后的自动 diff 报告还可以继续增强
+
 ## 核心目标
 
 不是"提取更多"，而是"让进入正式记忆的东西更稳、更可校正、更可整理"。
@@ -56,16 +74,16 @@ Narrative Layer
 ## 两周 MVP
 
 ### Week 1
-- [ ] 建 `candidate_memories` 表
-- [ ] 提取器改写入 candidate
-- [ ] 加 evidence_quote / source_span
-- [ ] 加规则校验器 v1（speaker/时间/taboo）
-- [ ] 加 valid_from / valid_to
+- [x] 建 `candidate_memories` 表
+- [x] 提取器改写入 candidate
+- [x] 加 evidence_quote / source_span
+- [x] 加规则校验器 v1（speaker/时间/taboo）
+- [x] 加 valid_from / valid_to
 
 ### Week 2
 - [ ] 最小 consolidation job
 - [ ] 检索结果带 confidence/source_count
-- [ ] 微信增量 pipeline 命令
+- [x] 微信增量 pipeline 命令
 
 ---
 

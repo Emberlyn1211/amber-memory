@@ -10,6 +10,31 @@ class CandidateStore:
     def __init__(self, conn):
         self.conn = conn
 
+    @staticmethod
+    def _text(value, default: str = "") -> str:
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list, tuple, set)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    @staticmethod
+    def _json_text(value, default):
+        if value is None or value == "":
+            value = default
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False)
+
+    @staticmethod
+    def _float(value, default: float = 0.5) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
     def insert(self, candidate: dict) -> str:
         """Insert a new candidate memory."""
         import uuid
@@ -24,25 +49,25 @@ class CandidateStore:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             candidate_id,
-            candidate.get("source_id", ""),
-            candidate.get("source_type", ""),
-            candidate.get("source_session", ""),
-            candidate.get("source_span", ""),
-            candidate.get("speaker_id", ""),
-            candidate.get("speaker_name", ""),
-            candidate.get("subject_guess", ""),
-            candidate.get("memory_type", "thought"),
-            candidate.get("abstract", ""),
-            candidate.get("overview", ""),
-            candidate.get("content", ""),
-            candidate.get("evidence_quote", ""),
-            candidate.get("confidence", 0.5),
-            candidate.get("extraction_reason", ""),
-            candidate.get("language", "zh-CN"),
-            json.dumps(candidate.get("conflicts_with", [])),
-            candidate.get("status", "pending"),
+            self._text(candidate.get("source_id", "")),
+            self._text(candidate.get("source_type", "")),
+            self._text(candidate.get("source_session", "")),
+            self._text(candidate.get("source_span", "")),
+            self._text(candidate.get("speaker_id", "")),
+            self._text(candidate.get("speaker_name", "")),
+            self._text(candidate.get("subject_guess", "")),
+            self._text(candidate.get("memory_type", "thought"), "thought"),
+            self._text(candidate.get("abstract", "")),
+            self._text(candidate.get("overview", "")),
+            self._text(candidate.get("content", "")),
+            self._text(candidate.get("evidence_quote", "")),
+            self._float(candidate.get("confidence", 0.5), 0.5),
+            self._text(candidate.get("extraction_reason", "")),
+            self._text(candidate.get("language", "zh-CN"), "zh-CN"),
+            self._json_text(candidate.get("conflicts_with", []), []),
+            self._text(candidate.get("status", "pending"), "pending"),
             now,
-            json.dumps(candidate.get("meta", {}))
+            self._json_text(candidate.get("meta", {}), {})
         ))
         self.conn.commit()
         return candidate_id

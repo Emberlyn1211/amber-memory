@@ -7,6 +7,8 @@ Adapted from OpenViking's SessionCompressor with candidate layer.
 """
 
 import logging
+from hashlib import sha1
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -177,6 +179,9 @@ class SessionCompressor:
         stats: ExtractionStats,
     ) -> Optional[Context]:
         """Create Context from candidate and store it."""
+        person_id = self._resolve_person(candidate)
+        if person_id:
+            candidate.meta = {**(candidate.meta or {}), "person_id": person_id}
         ctx = self.extractor.candidate_to_context(candidate, session_id)
 
         # Try to assess importance via LLM
@@ -218,10 +223,56 @@ class SessionCompressor:
             stats.skipped += 1
             return False
 
+        person_id = self._resolve_person(candidate)
         target.abstract = payload.abstract
         target.overview = payload.overview
         target.content = payload.content
+        target.confidence = max(target.confidence, candidate.confidence)
+        target.source_count = max(1, target.source_count) + 1
+        target.last_verified_at = time.time()
+        if candidate.conflicts_with:
+            target.stability = "conflicting"
+        elif target.stability != "conflicting":
+            target.stability = "stable" if target.confidence >= 0.75 else "drifting"
+        if person_id and not target.person_id:
+            target.person_id = person_id
+        target.meta = {
+            **target.meta,
+            "last_merged_source_id": candidate.source_id,
+            "last_merged_source_session": candidate.source_session,
+            "last_merge_confidence": candidate.confidence,
+        }
         self.store.put(target)
         stats.merged += 1
         logger.info(f"Merged into: {target.uri} — {target.abstract[:60]}")
         return True
+
+    def _resolve_person(self, candidate: CandidateMemory) -> str:
+        names = [
+            candidate.subject_guess.strip(),
+            candidate.speaker_name.strip(),
+        ]
+        names = [name for name in names if name and name.lower() not in {"unknown", "frankie"}]
+        if not names:
+            return ""
+
+        canonical_name = names[0]
+        existing = self.store.find_person_by_name(canonical_name)
+        if existing:
+            person_id = existing["person_id"]
+        else:
+            person_id = "person_" + sha1(canonical_name.encode("utf-8")).hexdigest()[:12]
+
+        self.store.put_person(
+            person_id=person_id,
+            canonical_name=canonical_name,
+            aliases=list(dict.fromkeys(names)),
+            source_names=list(dict.fromkeys(names)),
+            confidence=candidate.confidence,
+            meta={
+                "last_category": candidate.category,
+                "last_source_id": candidate.source_id,
+                "last_source_session": candidate.source_session,
+            },
+        )
+        return person_id
